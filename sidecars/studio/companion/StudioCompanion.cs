@@ -106,6 +106,7 @@ namespace WallpaperStudioCompanion
 
         public const uint GW_HWNDNEXT = 2;
         public const uint GW_HWNDPREV = 3;
+        public const uint GW_OWNER = 4;
         public static readonly IntPtr HWND_TOP = IntPtr.Zero;
 
         public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
@@ -267,6 +268,12 @@ namespace WallpaperStudioCompanion
                 GetWindowThreadProcessId(hWnd, out pid);
                 if (!pids.Contains(pid)) return true;
                 if (!IsWindowVisible(hWnd)) return true;
+                if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero) return true;
+                int ex = GetWindowLong(hWnd, GWL_EXSTYLE);
+                if ((ex & WS_EX_TOOLWINDOW) != 0) return true;
+                StringBuilder clsBuf = new StringBuilder(64);
+                GetClassName(hWnd, clsBuf, 64);
+                if (!string.Equals(clsBuf.ToString(), "Chrome_WidgetWin_1", StringComparison.Ordinal)) return true;
                 RECT r;
                 if (GetWindowRect(hWnd, out r) && r.Width >= 260 && r.Height >= 180)
                 {
@@ -286,6 +293,19 @@ namespace WallpaperStudioCompanion
             for (int i = 0; i < wins.Count; i++)
             {
                 if (wins[i] == fg) return wins[i];
+            }
+            if (fg != IntPtr.Zero)
+            {
+                IntPtr cur = GetWindow(fg, GW_OWNER);
+                int hops = 0;
+                while (cur != IntPtr.Zero && hops++ < 8)
+                {
+                    for (int i = 0; i < wins.Count; i++)
+                    {
+                        if (wins[i] == cur) return wins[i];
+                    }
+                    cur = GetWindow(cur, GW_OWNER);
+                }
             }
             IntPtr best = wins[0];
             long bestArea = 0;
