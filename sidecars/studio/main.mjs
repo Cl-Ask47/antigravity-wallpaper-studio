@@ -60,10 +60,11 @@ const DEFAULT_CONFIG = {
   docMaskEnabled: true,
   docMaskMode: 'auto', // 'auto' | 'dark' | 'light'
   hostBgColor: '#0f1419',
-  // Power saving
+  // Power saving & conflict protection
   lowPowerMode: false,
   pauseWhenUnfocused: true,
   lowPowerStaticMode: false,
+  autoYieldOnConflict: true,
 };
 
 function clamp(n, min, max, fallback) {
@@ -193,6 +194,10 @@ function sanitizeConfig(raw) {
       typeof src.lowPowerStaticMode === 'boolean'
         ? src.lowPowerStaticMode
         : DEFAULT_CONFIG.lowPowerStaticMode,
+    autoYieldOnConflict:
+      typeof src.autoYieldOnConflict === 'boolean'
+        ? src.autoYieldOnConflict
+        : DEFAULT_CONFIG.autoYieldOnConflict,
   };
 }
 
@@ -416,6 +421,7 @@ function buildCompanionPayload(telemetry) {
     docMaskColor: resolveDocMaskColor(),
     lowPowerMode: config.lowPowerMode,
     pauseWhenUnfocused: config.pauseWhenUnfocused,
+    autoYieldOnConflict: config.autoYieldOnConflict,
     stageUrl: port > 0 ? `http://127.0.0.1:${port}/stage?localAssets=1` : '',
     previewPath: wp?.previewPath || '',
     mediaPath: wp?.effectiveBackdropPath || '',
@@ -595,6 +601,7 @@ app.api('/api/live', (data) => {
     docMaskColor: resolveDocMaskColor(),
     lowPowerMode: config.lowPowerMode,
     pauseWhenUnfocused: config.pauseWhenUnfocused,
+    autoYieldOnConflict: config.autoYieldOnConflict,
   });
   return { ok: true };
 });

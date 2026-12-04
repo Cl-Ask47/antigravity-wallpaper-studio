@@ -27,12 +27,17 @@ namespace WallpaperStudioCompanion
 {
     public class CompanionState
     {
+        public CompanionState()
+        {
+            autoYieldOnConflict = true;
+        }
         public bool shutdown { get; set; }
         public bool backdropEnabled { get; set; }
         public bool hudEnabled { get; set; }
         public bool docMaskEnabled { get; set; }
         public bool lowPowerMode { get; set; }
         public bool pauseWhenUnfocused { get; set; }
+        public bool autoYieldOnConflict { get; set; }
         public string docMaskColor { get; set; }
         public string stageUrl { get; set; }
         public string previewPath { get; set; }
@@ -87,6 +92,17 @@ namespace WallpaperStudioCompanion
             public int X;
             public int Y;
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        public const uint MONITOR_DEFAULTTONEAREST = 2;
 
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_TRANSPARENT = 0x00000020;
@@ -194,6 +210,12 @@ namespace WallpaperStudioCompanion
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
@@ -428,6 +450,63 @@ namespace WallpaperStudioCompanion
             }
             catch { }
             return false;
+        }
+
+        private static readonly HashSet<string> GameEngineClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "UnrealWindow", "UnityWndClass", "RiotWindowClass", "Valve001", "SDL_app",
+            "CryENGINE", "GLFW30", "D3DProxyWindow", "CrossFire", "TGameWindow"
+        };
+
+        private static readonly HashSet<string> ShellClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow", "TaskListThumbnailWnd", "Windows.UI.Core.CoreWindow"
+        };
+
+        public static string DetectConflictForeground(IntPtr fg)
+        {
+            if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg) || IsWindowCloaked(fg)) return "";
+            try
+            {
+                StringBuilder clsBuf = new StringBuilder(64);
+                GetClassName(fg, clsBuf, 64);
+                string cls = clsBuf.ToString();
+                if (string.IsNullOrEmpty(cls) || ShellClasses.Contains(cls)) return "";
+                if (GameEngineClasses.Contains(cls)) return "game_window";
+
+                RECT fr;
+                if (GetWindowRect(fg, out fr) && fr.Width >= 200 && fr.Height >= 200)
+                {
+                    IntPtr hMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                    if (hMon != IntPtr.Zero)
+                    {
+                        MONITORINFO mi = new MONITORINFO();
+                        mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+                        if (GetMonitorInfo(hMon, ref mi))
+                        {
+                            long monArea = (long)mi.rcMonitor.Width * mi.rcMonitor.Height;
+                            if (monArea > 0)
+                            {
+                                int il = Math.Max(mi.rcMonitor.Left, fr.Left);
+                                int it = Math.Max(mi.rcMonitor.Top, fr.Top);
+                                int ir = Math.Min(mi.rcMonitor.Right, fr.Right);
+                                int ib = Math.Min(mi.rcMonitor.Bottom, fr.Bottom);
+                                if (ir > il && ib > it)
+                                {
+                                    long interArea = (long)(ir - il) * (ib - it);
+                                    if (interArea >= (long)(monArea * 0.92))
+                                    {
+                                        return "fullscreen";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "";
         }
 
         public static void RestoreAllAntigravityWindows()
@@ -1088,6 +1167,9 @@ namespace WallpaperStudioCompanion
         private static DateTime _unfocusedSinceUtc = DateTime.MinValue;
         private static bool _pausedByPower = false;
         private static string _pauseReason = "";
+        private static int _selfPid = 0;
+        private static bool _dwmYielded = false;
+        private static string _dwmYieldReason = "";
         private static DateTime _lastTitlePoll = DateTime.MinValue;
         private static int _insetL = 0, _insetT = 0, _insetR = 0, _insetB = 0;
         private static double _cachedDpiScale = 1.0;
@@ -1150,6 +1232,9 @@ namespace WallpaperStudioCompanion
                 obj["lowPowerMode"] = _state.lowPowerMode;
                 obj["pausedByPower"] = _pausedByPower;
                 obj["pauseReason"] = _pauseReason;
+                obj["dwmYielded"] = _dwmYielded;
+                obj["dwmYieldReason"] = _dwmYieldReason;
+                obj["autoYieldOnConflict"] = _state.autoYieldOnConflict;
                 lock (_docLock)
                 {
                     obj["docVisible"] = _docVisible;
@@ -1206,6 +1291,7 @@ namespace WallpaperStudioCompanion
         [STAThread]
         public static void Main(string[] args)
         {
+            _selfPid = Process.GetCurrentProcess().Id;
             _bootUtc = DateTime.UtcNow;
             Native.EnableDpiAwareness();
             try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal; } catch { }
@@ -1743,6 +1829,15 @@ namespace WallpaperStudioCompanion
                 if (_geomTimer != null) _geomTimer.Interval = TimeSpan.FromMilliseconds(_state.lowPowerMode ? 480 : 240);
                 SyncGeometry(false);
             }
+            if (patch.ContainsKey("autoYieldOnConflict"))
+            {
+                bool b;
+                if (bool.TryParse(Convert.ToString(patch["autoYieldOnConflict"]), out b))
+                {
+                    _state.autoYieldOnConflict = b;
+                    SyncGeometry(false);
+                }
+            }
 
             if (alphaDirty && _state.backdropEnabled && _trackedAgy != IntPtr.Zero && Native.IsWindowVisible(_trackedAgy) && !Native.IsIconic(_trackedAgy))
             {
@@ -1828,10 +1923,52 @@ namespace WallpaperStudioCompanion
             catch { }
         }
 
+        private static void YieldForDwmConflict(IntPtr tracked, string reason)
+        {
+            _dwmYieldReason = reason;
+            _pausedByPower = true;
+            _pauseReason = reason;
+            if (_dwmYielded) return;
+            _dwmYielded = true;
+            try
+            {
+                if (tracked != IntPtr.Zero)
+                {
+                    Native.SetWindowAlpha(tracked, 255);
+                    _lastAppliedAlpha = 255;
+                }
+            }
+            catch { }
+            try
+            {
+                if (_backdrop != null)
+                {
+                    if (_backdrop.Handle != IntPtr.Zero && _lastBackdropShown)
+                    {
+                        Native.SetWindowPos(_backdrop.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
+                        _lastBackdropShown = false;
+                    }
+                    _backdrop.SetPowerPaused(true, true);
+                    _backdrop.ApplyMemoryTarget(true);
+                    _backdrop.TrySuspendWhenHidden(true);
+                }
+                if (_hud != null && _hud.Handle != IntPtr.Zero && _lastHudShown)
+                {
+                    Native.SetWindowPos(_hud.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                        Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
+                    _lastHudShown = false;
+                }
+            }
+            catch { }
+        }
+
         private static void RestoreAndHide()
         {
             if (_alreadyHidden) return;
             _alreadyHidden = true;
+            _dwmYielded = false;
+            _dwmYieldReason = "";
 
             try
             {
@@ -1978,7 +2115,33 @@ namespace WallpaperStudioCompanion
             bool wantStageBoot = _state.backdropEnabled && !string.IsNullOrEmpty(_state.stageUrl) && _backdrop.Handle != IntPtr.Zero;
             bool wvBootSettled = _backdrop.WebViewReady || !string.IsNullOrEmpty(_backdrop.WebViewError) || (DateTime.UtcNow - _bootUtc).TotalMilliseconds >= 2500;
             bool wantBackdrop = wantStageBoot && wvBootSettled;
-            bool wantHud = _state.hudEnabled && _hud.Handle != IntPtr.Zero;
+
+            IntPtr fg = Native.GetForegroundWindow();
+            uint fgPid = 0;
+            if (fg != IntPtr.Zero) Native.GetWindowThreadProcessId(fg, out fgPid);
+            bool isAgyFg = (fg == tracked) || (fgPid != 0 && (_cachedAgyPids.Contains(fgPid) || fgPid == (uint)_selfPid));
+
+            if (_state.autoYieldOnConflict && !_isMovingOrSizing && !isAgyFg)
+            {
+                string conflictReason = Native.DetectConflictForeground(fg);
+                if (string.IsNullOrEmpty(conflictReason) && Native.IsWindowFullyOccluded(tracked, _backdrop.Handle, _hud.Handle, rect))
+                {
+                    conflictReason = "occluded";
+                }
+                if (!string.IsNullOrEmpty(conflictReason))
+                {
+                    YieldForDwmConflict(tracked, conflictReason);
+                    return;
+                }
+            }
+            if (_dwmYielded)
+            {
+                _dwmYielded = false;
+                _dwmYieldReason = "";
+                _backdrop.EnsureResumed();
+            }
+
+            bool wantHud = _state.hudEnabled && _hud.Handle != IntPtr.Zero && (isAgyFg || _isMovingOrSizing);
 
             if (wantStageBoot && !wantBackdrop)
             {
@@ -2012,10 +2175,6 @@ namespace WallpaperStudioCompanion
                     }
                     else if (_state.pauseWhenUnfocused && !_isMovingOrSizing)
                     {
-                        IntPtr fg = Native.GetForegroundWindow();
-                        uint fgPid = 0;
-                        if (fg != IntPtr.Zero) Native.GetWindowThreadProcessId(fg, out fgPid);
-                        bool isAgyFg = (fg == tracked) || (fgPid != 0 && _cachedAgyPids.Contains(fgPid));
                         if (!isAgyFg)
                         {
                             if (_unfocusedSinceUtc == DateTime.MinValue) _unfocusedSinceUtc = DateTime.UtcNow;

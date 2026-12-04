@@ -751,6 +751,10 @@
               <span>极致省电（仅静态图）</span>
               <input type="checkbox" id="chkLowPowerStatic" />
             </div>
+            <div class="ctrl-inline" title="当鸣潮/Unity等窗口化游戏、全屏应用在前台或 Antigravity 被完全遮挡时，自动隐藏背板与小圆环并恢复不透明，防止黑屏/闪烁/DWM重启">
+              <span>游戏/全屏防冲突自动退避</span>
+              <input type="checkbox" id="chkAutoYield" />
+            </div>
             <div class="status-foot" style="margin-top:6px">
               开启后：失焦/遮挡自动暂停播放并切入低内存档位、隐藏时挂起渲染进程、3D 场景自动以 1.0x 清晰度 / 24 FPS 运行，兼顾流畅清晰与省电。
             </div>
@@ -1130,6 +1134,7 @@
       document.getElementById('chkLowPower').checked = !!config.lowPowerMode;
       document.getElementById('chkPauseUnfocused').checked = !!config.pauseWhenUnfocused;
       document.getElementById('chkLowPowerStatic').checked = !!config.lowPowerStaticMode;
+      document.getElementById('chkAutoYield').checked = config.autoYieldOnConflict !== false;
       document.getElementById('rowPauseUnfocused').style.opacity = config.lowPowerMode ? '1' : '0.5';
       document.getElementById('rowLowPowerStatic').style.opacity = config.lowPowerMode ? '1' : '0.5';
 
@@ -1561,6 +1566,9 @@
         lowPowerStaticMode: e.target.checked,
         ...(e.target.checked ? { lowPowerMode: true } : {}),
       }, true);
+    });
+    document.getElementById('chkAutoYield').addEventListener('change', (e) => {
+      patchConfig({ autoYieldOnConflict: e.target.checked }, true);
     });
     document.getElementById('btnNextWp').addEventListener('click', triggerNextWallpaper);
     document.getElementById('btnRotNextSide').addEventListener('click', triggerNextWallpaper);
