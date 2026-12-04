@@ -509,6 +509,31 @@ namespace WallpaperStudioCompanion
             return "";
         }
 
+        public static string FindVisibleGameWindow()
+        {
+            string foundCls = "";
+            try
+            {
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+                {
+                    if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd)) return true;
+                    StringBuilder clsBuf = new StringBuilder(64);
+                    GetClassName(hWnd, clsBuf, 64);
+                    string cls = clsBuf.ToString();
+                    if (!GameEngineClasses.Contains(cls)) return true;
+                    RECT r;
+                    if (GetWindowRect(hWnd, out r) && r.Width >= 200 && r.Height >= 160)
+                    {
+                        foundCls = cls;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return foundCls;
+        }
+
         public static void RestoreAllAntigravityWindows()
         {
             List<IntPtr> wins = FindAntigravityWindows();
@@ -1170,6 +1195,9 @@ namespace WallpaperStudioCompanion
         private static int _selfPid = 0;
         private static bool _dwmYielded = false;
         private static string _dwmYieldReason = "";
+        private static DateTime _lastGameScanUtc = DateTime.MinValue;
+        private static string _cachedVisibleGameCls = "";
+        private static DateTime _lastConflictSeenUtc = DateTime.MinValue;
         private static DateTime _lastTitlePoll = DateTime.MinValue;
         private static int _insetL = 0, _insetT = 0, _insetR = 0, _insetB = 0;
         private static double _cachedDpiScale = 1.0;
@@ -1949,9 +1977,10 @@ namespace WallpaperStudioCompanion
                             Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
                         _lastBackdropShown = false;
                     }
-                    _backdrop.SetPowerPaused(true, true);
+                    _backdrop.SetPlaybackActive(false);
                     _backdrop.ApplyMemoryTarget(true);
                     _backdrop.TrySuspendWhenHidden(true);
+                    Native.TrimWorkingSet();
                 }
                 if (_hud != null && _hud.Handle != IntPtr.Zero && _lastHudShown)
                 {
@@ -2121,16 +2150,36 @@ namespace WallpaperStudioCompanion
             if (fg != IntPtr.Zero) Native.GetWindowThreadProcessId(fg, out fgPid);
             bool isAgyFg = (fg == tracked) || (fgPid != 0 && (_cachedAgyPids.Contains(fgPid) || fgPid == (uint)_selfPid));
 
-            if (_state.autoYieldOnConflict && !_isMovingOrSizing && !isAgyFg)
+            if (_state.autoYieldOnConflict && !_isMovingOrSizing)
             {
-                string conflictReason = Native.DetectConflictForeground(fg);
-                if (string.IsNullOrEmpty(conflictReason) && Native.IsWindowFullyOccluded(tracked, _backdrop.Handle, _hud.Handle, rect))
+                if (forceDiscovery || (DateTime.UtcNow - _lastGameScanUtc).TotalMilliseconds >= 1000)
                 {
-                    conflictReason = "occluded";
+                    _lastGameScanUtc = DateTime.UtcNow;
+                    _cachedVisibleGameCls = Native.FindVisibleGameWindow();
                 }
+
+                string conflictReason = "";
+                if (!string.IsNullOrEmpty(_cachedVisibleGameCls))
+                {
+                    conflictReason = "game_visible:" + _cachedVisibleGameCls;
+                }
+                else if (!isAgyFg)
+                {
+                    conflictReason = Native.DetectConflictForeground(fg);
+                    if (string.IsNullOrEmpty(conflictReason) && Native.IsWindowFullyOccluded(tracked, _backdrop.Handle, _hud.Handle, rect))
+                    {
+                        conflictReason = "occluded";
+                    }
+                }
+
                 if (!string.IsNullOrEmpty(conflictReason))
                 {
+                    _lastConflictSeenUtc = DateTime.UtcNow;
                     YieldForDwmConflict(tracked, conflictReason);
+                    return;
+                }
+                if (_dwmYielded && (DateTime.UtcNow - _lastConflictSeenUtc).TotalMilliseconds < 2500)
+                {
                     return;
                 }
             }
