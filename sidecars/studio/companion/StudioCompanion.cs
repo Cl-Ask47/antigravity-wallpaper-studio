@@ -461,8 +461,48 @@ namespace WallpaperStudioCompanion
         private static readonly HashSet<string> ShellClasses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-            "NotifyIconOverflowWindow", "TaskListThumbnailWnd", "Windows.UI.Core.CoreWindow"
+            "NotifyIconOverflowWindow", "TaskListThumbnailWnd", "Windows.UI.Core.CoreWindow",
+            "MultitaskingViewFrame", "XamlExplorerHostIslandWindow", "Shell_InputSwitchTopLevelWindow",
+            "IME", "MSCTFIME UI", "Sogou_TSF_UI"
         };
+
+        public static string DetectExternalAppForeground(IntPtr fg)
+        {
+            if (fg == IntPtr.Zero || !IsWindowVisible(fg) || IsIconic(fg) || IsWindowCloaked(fg)) return "";
+            try
+            {
+                int ex = GetWindowLong(fg, GWL_EXSTYLE);
+                if ((ex & WS_EX_TOOLWINDOW) != 0) return "";
+                StringBuilder clsBuf = new StringBuilder(64);
+                GetClassName(fg, clsBuf, 64);
+                string cls = clsBuf.ToString();
+                if (string.IsNullOrEmpty(cls) || ShellClasses.Contains(cls) || cls.StartsWith("SoPY_", StringComparison.OrdinalIgnoreCase)) return "";
+                RECT fr;
+                if (!GetWindowRect(fg, out fr) || fr.Width < 120 || fr.Height < 80) return "";
+                uint fgPid = 0;
+                GetWindowThreadProcessId(fg, out fgPid);
+                string procName = "";
+                if (fgPid != 0)
+                {
+                    try
+                    {
+                        using (Process p = Process.GetProcessById((int)fgPid))
+                        {
+                            procName = p.ProcessName ?? "";
+                        }
+                    }
+                    catch { }
+                }
+                if (string.Equals(procName, "explorer", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cls, "CabinetWClass", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "";
+                }
+                return string.IsNullOrEmpty(procName) ? cls : procName;
+            }
+            catch { }
+            return "";
+        }
 
         public static string DetectConflictForeground(IntPtr fg)
         {
@@ -562,6 +602,7 @@ namespace WallpaperStudioCompanion
         private IntPtr _hwnd = IntPtr.Zero;
         private DispatcherTimer _resyncTimer1 = null;
         private DispatcherTimer _resyncTimer2 = null;
+        private DispatcherTimer _suspendTimer = null;
         private bool _lowPowerDesired = false;
         private bool _lowPowerApplied = false;
         private bool _hasLowPowerApplied = false;
@@ -892,8 +933,51 @@ namespace WallpaperStudioCompanion
             catch { }
         }
 
+        public void CancelDelayedSuspend()
+        {
+            try
+            {
+                if (_suspendTimer != null && _suspendTimer.IsEnabled)
+                {
+                    _suspendTimer.Stop();
+                }
+            }
+            catch { }
+        }
+
+        public void ScheduleSuspendAfterUnload()
+        {
+            try
+            {
+                if (_suspendTimer == null)
+                {
+                    _suspendTimer = new DispatcherTimer(DispatcherPriority.Background);
+                    _suspendTimer.Interval = TimeSpan.FromMilliseconds(250);
+                    _suspendTimer.Tick += delegate
+                    {
+                        _suspendTimer.Stop();
+                        try
+                        {
+                            if (_playbackActive || !_wvReady || _webView.CoreWebView2 == null) return;
+                            if (_hwnd != IntPtr.Zero && !Native.IsWindowVisible(_hwnd))
+                            {
+                                ApplyMemoryTarget(true);
+                                TrySuspendWhenHidden(true);
+                                Native.TrimWorkingSet();
+                            }
+                        }
+                        catch { }
+                    };
+                }
+                _suspendTimer.Stop();
+                _suspendTimer.Start();
+            }
+            catch { }
+        }
+
         public void EnsureResumed()
         {
+            CancelDelayedSuspend();
             if (!_wvReady || _webView.CoreWebView2 == null) return;
             try
             {
@@ -907,6 +991,7 @@ namespace WallpaperStudioCompanion
 
         public void SetPlaybackActive(bool active)
         {
+            if (active) CancelDelayedSuspend();
             if (_playbackActive == active) return;
             _playbackActive = active;
             if (active) EnsureResumed();
@@ -1965,24 +2050,23 @@ namespace WallpaperStudioCompanion
                     Native.SetWindowAlpha(tracked, 255);
                     _lastAppliedAlpha = 255;
                 }
+                Native.RestoreAllAntigravityWindows();
             }
             catch { }
             try
             {
                 if (_backdrop != null)
                 {
-                    if (_backdrop.Handle != IntPtr.Zero && _lastBackdropShown)
+                    if (_backdrop.Handle != IntPtr.Zero)
                     {
                         Native.SetWindowPos(_backdrop.Handle, IntPtr.Zero, 0, 0, 0, 0,
                             Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
                         _lastBackdropShown = false;
                     }
                     _backdrop.SetPlaybackActive(false);
-                    _backdrop.ApplyMemoryTarget(true);
-                    _backdrop.TrySuspendWhenHidden(true);
-                    Native.TrimWorkingSet();
+                    _backdrop.ScheduleSuspendAfterUnload();
                 }
-                if (_hud != null && _hud.Handle != IntPtr.Zero && _lastHudShown)
+                if (_hud != null && _hud.Handle != IntPtr.Zero)
                 {
                     Native.SetWindowPos(_hud.Handle, IntPtr.Zero, 0, 0, 0, 0,
                         Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
@@ -2011,22 +2095,20 @@ namespace WallpaperStudioCompanion
             catch { }
             try
             {
-                if (_backdrop != null && _backdrop.Handle != IntPtr.Zero && _lastBackdropShown)
+                if (_backdrop != null)
                 {
+                    if (_backdrop.Handle != IntPtr.Zero)
+                    {
+                        Native.SetWindowPos(_backdrop.Handle, IntPtr.Zero, 0, 0, 0, 0,
+                            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
+                        _lastBackdropShown = false;
+                    }
                     _backdrop.SetPlaybackActive(false);
-                    Native.SetWindowPos(_backdrop.Handle, IntPtr.Zero, 0, 0, 0, 0,
-                        Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
-                    _lastBackdropShown = false;
-                }
-                if (_state.lowPowerMode && _backdrop != null)
-                {
                     _pausedByPower = true;
                     _pauseReason = "minimized";
-                    _backdrop.ApplyMemoryTarget(true);
-                    _backdrop.TrySuspendWhenHidden(true);
-                    Native.TrimWorkingSet();
+                    _backdrop.ScheduleSuspendAfterUnload();
                 }
-                if (_hud != null && _hud.Handle != IntPtr.Zero && _lastHudShown)
+                if (_hud != null && _hud.Handle != IntPtr.Zero)
                 {
                     Native.SetWindowPos(_hud.Handle, IntPtr.Zero, 0, 0, 0, 0,
                         Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
@@ -2152,24 +2234,22 @@ namespace WallpaperStudioCompanion
 
             if (_state.autoYieldOnConflict && !_isMovingOrSizing)
             {
-                if (forceDiscovery || (DateTime.UtcNow - _lastGameScanUtc).TotalMilliseconds >= 1000)
-                {
-                    _lastGameScanUtc = DateTime.UtcNow;
-                    _cachedVisibleGameCls = Native.FindVisibleGameWindow();
-                }
-
                 string conflictReason = "";
-                if (!string.IsNullOrEmpty(_cachedVisibleGameCls))
+                if (!isAgyFg)
                 {
-                    conflictReason = "game_visible:" + _cachedVisibleGameCls;
-                }
-                else if (!isAgyFg)
-                {
-                    conflictReason = Native.DetectConflictForeground(fg);
-                    if (string.IsNullOrEmpty(conflictReason) && Native.IsWindowFullyOccluded(tracked, _backdrop.Handle, _hud.Handle, rect))
+                    string extApp = Native.DetectExternalAppForeground(fg);
+                    if (!string.IsNullOrEmpty(extApp))
+                    {
+                        conflictReason = "fg_app:" + extApp;
+                    }
+                    else if (Native.IsWindowFullyOccluded(tracked, _backdrop.Handle, _hud.Handle, rect))
                     {
                         conflictReason = "occluded";
                     }
+                }
+                else
+                {
+                    _cachedVisibleGameCls = "";
                 }
 
                 if (!string.IsNullOrEmpty(conflictReason))
@@ -2178,15 +2258,12 @@ namespace WallpaperStudioCompanion
                     YieldForDwmConflict(tracked, conflictReason);
                     return;
                 }
-                if (_dwmYielded && (DateTime.UtcNow - _lastConflictSeenUtc).TotalMilliseconds < 2500)
-                {
-                    return;
-                }
             }
             if (_dwmYielded)
             {
                 _dwmYielded = false;
                 _dwmYieldReason = "";
+                _backdrop.CancelDelayedSuspend();
                 _backdrop.EnsureResumed();
             }
 
