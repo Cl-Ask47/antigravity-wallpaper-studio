@@ -135,6 +135,7 @@ namespace WallpaperStudioCompanion
         public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
 
         public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        public const int DWMWA_CLOAK = 13;
         public const int DWMWA_CLOAKED = 14;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         public const int DWMWCP_ROUND = 2;
@@ -378,6 +379,17 @@ namespace WallpaperStudioCompanion
             try
             {
                 SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, new IntPtr(-1), new IntPtr(-1));
+            }
+            catch { }
+        }
+
+        public static void SetWindowCloaked(IntPtr hwnd, bool cloaked)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int val = cloaked ? 1 : 0;
+                DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, ref val, sizeof(int));
             }
             catch { }
         }
@@ -665,8 +677,7 @@ namespace WallpaperStudioCompanion
             SourceInitialized += delegate
             {
                 _hwnd = new WindowInteropHelper(this).Handle;
-                ClearValue(WidthProperty);
-                ClearValue(HeightProperty);
+                Native.SetWindowCloaked(_hwnd, true);
                 int ex = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
                 Native.SetWindowLong(
                     _hwnd,
@@ -679,6 +690,16 @@ namespace WallpaperStudioCompanion
                 }
                 catch { }
             };
+        }
+
+        public void ClearFixedSize()
+        {
+            try
+            {
+                ClearValue(WidthProperty);
+                ClearValue(HeightProperty);
+            }
+            catch { }
         }
 
         public void StartWebViewInit()
@@ -1104,6 +1125,7 @@ namespace WallpaperStudioCompanion
             SourceInitialized += delegate
             {
                 _hwnd = new WindowInteropHelper(this).Handle;
+                Native.SetWindowCloaked(_hwnd, true);
                 int ex = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
                 Native.SetWindowLong(_hwnd, Native.GWL_EXSTYLE, ex | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
             };
@@ -1502,8 +1524,6 @@ namespace WallpaperStudioCompanion
                 SyncGeometry(true);
             };
 
-            _backdrop.Show();
-            _hud.Show();
             int initX = 0, initY = 0, initW = 1280, initH = 720;
             IntPtr initAgy = Native.PickPrimaryAntigravityWindow();
             if (initAgy != IntPtr.Zero)
@@ -1515,10 +1535,22 @@ namespace WallpaperStudioCompanion
                     initY = ir.Top;
                     initW = ir.Width;
                     initH = ir.Height;
+                    double initScale = Native.GetDpiScale(initAgy);
+                    if (initScale <= 0) initScale = 1.0;
+                    _backdrop.Left = initX / initScale;
+                    _backdrop.Top = initY / initScale;
+                    _backdrop.Width = Math.Max(200, initW / initScale);
+                    _backdrop.Height = Math.Max(140, initH / initScale);
                 }
             }
+            _backdrop.Show();
             Native.SetWindowPos(_backdrop.Handle, IntPtr.Zero, initX, initY, initW, initH, Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
+            _backdrop.ClearFixedSize();
+            Native.SetWindowCloaked(_backdrop.Handle, false);
+
+            _hud.Show();
             Native.SetWindowPos(_hud.Handle, IntPtr.Zero, -32000, -32000, 10, 10, Native.SWP_NOACTIVATE | Native.SWP_HIDEWINDOW);
+            Native.SetWindowCloaked(_hud.Handle, false);
 
             DispatcherTimer stateTimer = new DispatcherTimer();
             stateTimer.Interval = TimeSpan.FromMilliseconds(90);
